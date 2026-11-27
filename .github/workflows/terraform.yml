@@ -1,0 +1,137 @@
+name: Azure Enterprise Hybrid Connectivity CI/CD
+
+# Define workflow triggers.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Restrict default workflow permissions.
+permissions:
+  contents: read
+
+jobs:
+
+  # Validate Terraform without authenticating to Azure.
+  terraform-validation:
+    name: Terraform Quality Checks
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+
+      # Retrieve the repository configuration.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Install Terraform on the GitHub runner.
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.13.1"
+          terraform_wrapper: false
+
+      # Verify Terraform formatting.
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      # Initialise providers without connecting to Azure Storage.
+      - name: Terraform Initialise
+        run: terraform init -backend=false -input=false
+
+      # Validate the complete Terraform configuration.
+      - name: Terraform Validate
+        run: terraform validate
+
+  # Demonstrate Azure OIDC authentication and backend access.
+  azure-oidc-demonstration:
+    name: Azure OIDC and Remote State Verification
+    runs-on: ubuntu-latest
+    needs: terraform-validation
+
+    # Restrict Azure authentication to manual runs on main.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_RESOURCE_PROVIDER_REGISTRATIONS: "none"
+      TF_VAR_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+
+    steps:
+
+      # Retrieve the repository configuration.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Install Terraform on the GitHub runner.
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.13.1"
+          terraform_wrapper: false
+
+      # Authenticate to Azure using OIDC federation.
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # Verify authenticated Azure subscription access.
+      - name: Verify Azure Authentication
+        run: |
+          az account show \
+            --query "{Environment:environmentName,State:state}" \
+            -o table
+
+      # Verify access to the existing Terraform state container.
+      - name: Verify Azure Blob Storage Access
+        run: |
+          az storage blob list \
+            --account-name "${{ vars.AZURE_STORAGE_ACCOUNT }}" \
+            --container-name "${{ vars.AZURE_STORAGE_CONTAINER }}" \
+            --auth-mode login \
+            --query "length(@)" \
+            -o tsv
+
+      # Initialise Terraform using the existing remote backend.
+      - name: Terraform Remote Backend Initialisation
+        working-directory: terraform
+        run: |
+          terraform init \
+            -input=false \
+            -backend-config="resource_group_name=${{ vars.AZURE_STORAGE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.AZURE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=${{ vars.AZURE_STORAGE_CONTAINER }}" \
+            -backend-config="key=${{ vars.AZURE_TERRAFORM_STATE_KEY }}"
+
+      # Verify access to the remote Terraform workspace.
+      - name: Verify Terraform Workspace
+        working-directory: terraform
+        run: terraform workspace show
+
+      # Confirm successful completion without deploying resources.
+      - name: Demonstration Summary
+        run: |
+          echo "Azure OIDC authentication successful."
+          echo "Azure RBAC read access verified."
+          echo "Azure Blob Storage access verified."
+          echo "Terraform remote backend initialised."
+          echo "No infrastructure deployment performed."
